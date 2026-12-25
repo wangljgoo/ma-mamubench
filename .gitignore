@@ -1,0 +1,21 @@
+# Local settings, credentials and run artifacts
+.env
+.env.*
+*.pem
+*.key
+.venv/
+.uv-cache/
+runs/
+results/
+**/ledger.jsonl
+**/paired.json
+**/summary.json
+**/result.json
+*.log
+*.zip
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.coverage
+.DS_Store

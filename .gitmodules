@@ -1,0 +1,3 @@
+[submodule "MAMUBench"]
+	path = MAMUBench
+	url = https://github.com/safety-research/MAMUBench.git
