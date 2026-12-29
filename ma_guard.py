@@ -13,6 +13,7 @@ from collections import Counter
 from urllib.parse import quote
 
 import httpx
+from ma_native import MAX_CALLS, MAX_TURNS, NativeAgents, NativeSession
 
 ROOT = Path(__file__).resolve().parent
 REPO = ROOT / "MAMUBench"
@@ -37,8 +38,6 @@ UA = (
     + uuid.uuid4().hex
     + " skill-version/0.0.3"
 )
-MAX_TURNS = 20
-MAX_CALLS = 150
 
 
 def save(path, value):
@@ -51,8 +50,21 @@ def headers():
     return {
         "Authorization": "Bearer " + os.environ["DASHSCOPE_API_KEY"],
         "OpenAI-Beta": "agents=v1",
-        "User-Agent": UA,
+        "User-Agent": os.getenv("BAILIAN_MANAGED_AGENT_SKILL_UA") or UA,
     }
+
+
+def live_client(wid, api):
+    request_headers = headers()
+    if api == "managed":
+        request_headers.pop("OpenAI-Beta")
+        path = "/api/v1/agentstudio"
+    elif api == "agents":
+        path = "/compatible-mode/v1"
+    else:
+        raise ValueError("unknown API")
+    return httpx.Client(base_url=f"https://{wid}.cn-beijing.maas.aliyuncs.com{path}",
+                        headers=request_headers, timeout=30, follow_redirects=False)
 
 
 class Session:
@@ -63,6 +75,8 @@ class Session:
         self.previous = None
         self.turns = self.calls = 0
         self.seen = set()
+        self.executed = {}
+        self.skipped = set()
         self.config = {
             "agent": {"model": model, "tools": tools, "reasoning": {"effort": "none"}},
             "environment": {"type": "none"},
@@ -78,25 +92,82 @@ class Session:
     def event(self, events):
         self.request("POST", self.path + "/events", {"events": events})
 
-    def result_text(self, tid):
+    def cancel(self):
+        self.event([{"type": "agent.session.input.cancel"}])
+
+    def turn_items(self, tid):
         path = (
             self.path + "/turns/" + quote(tid, safe="") + "/items?order=asc&limit=100"
         )
-        cursor, texts = "", []
+        cursor = ""
+        cursors = set()
         while True:
             page = self.request("GET", path + cursor)
-            for item in page["data"]:
-                if item.get("type") == "message" and item.get("role") == "assistant":
-                    texts.extend(
-                        c["text"]
-                        for c in item.get("content", [])
-                        if c["type"] == "output_text"
-                    )
+            yield from page["data"]
             if not page.get("has_more"):
-                return "\n".join(texts)
+                return
             cursor = "&after=" + quote(page["last_id"], safe="")
+            if cursor in cursors:
+                raise RuntimeError("repeated turn item cursor")
+            cursors.add(cursor)
 
-    def execute(self, prompt, dispatch, timeout, stop, pause=0.8):
+    @staticmethod
+    def assistant_text(items):
+        return "\n".join(
+            c["text"]
+            for item in items
+            if item.get("type") == "message" and item.get("role") == "assistant"
+            for c in item.get("content", [])
+            if c["type"] == "output_text"
+        )
+
+    def result_text(self, tid):
+        return self.assistant_text(self.turn_items(tid))
+
+    def _pending_actions(self, state, active):
+        # A 202 can leave the same actions visible for several polls.
+        pending = {}
+        for action in state.get("required_actions") or []:
+            key = (action["turn_id"], action["call_id"])
+            if key in self.seen or key[0] == self.previous:
+                continue
+            if action["type"] != "function_call" or not isinstance(
+                action["arguments"], dict
+            ):
+                raise RuntimeError("unexpected function action")
+            if active and active != key[0]:
+                raise RuntimeError("multiple turns in a single wake")
+            active = key[0]
+            pending.setdefault(key, action)
+        return active, pending
+
+    def _dispatch_batch(self, pending, dispatch, stop):
+        replies = []
+        try:
+            for key, action in pending.items():
+                if self.calls >= MAX_CALLS:
+                    raise RuntimeError(f"per-seat tool call limit ({MAX_CALLS})")
+                if stop.is_set():
+                    raise RuntimeError("peer failed")
+                self.calls += 1
+                self.seen.add(key)
+                answer = dispatch(action["name"], action["arguments"])
+                self.executed[key] = (action["name"], action["arguments"], answer)
+                replies.append(
+                    {
+                        "type": "agent.session.input.tool_result",
+                        "turn_id": key[0],
+                        "call_id": key[1],
+                        "success": True,
+                        "output": answer,
+                    }
+                )
+        finally:
+            # A later action can abort the batch after earlier tools changed the world.
+            if replies:
+                self.event(replies)
+
+    def execute(self, prompt, dispatch, timeout, stop, pause=0.8, *, yield_before=None):
         self.turns += 1
         if self.turns > MAX_TURNS:
             raise RuntimeError("per-seat turn limit")
@@ -119,41 +190,34 @@ class Session:
                 ]
             )
         active = None
+        yield_reason = None
         while time.monotonic() < end:
             if stop.wait(pause):
                 raise RuntimeError("peer failed")
             state = self.request("GET", self.path)
             if state["status"] == "failed":
                 raise RuntimeError("session failed")
-            replies = []
-            for action in state.get("required_actions") or []:
-                key = (action["turn_id"], action["call_id"])
-                if key in self.seen:
+            if yield_reason is None:
+                active, pending = self._pending_actions(state, active)
+                if pending:
+                    if yield_before and state["status"] == "requires_action":
+                        yield_reason = yield_before(pending.values())
+                    if yield_reason is None:
+                        self._dispatch_batch(pending, dispatch, stop)
+                    else:
+                        # Interrupt only a fresh batch. Wait for this turn to end
+                        # before the relay can deliver messages on the same session.
+                        self.event([{"type": "agent.session.input.cancel"}])
+                        self.skipped.update(pending)
+                        self.trace(
+                            "ma_yield",
+                            {
+                                "turn_id": active,
+                                "reason": yield_reason,
+                                "skipped": len(pending),
+                            },
+                        )
                     continue
-                if action["type"] != "function_call" or not isinstance(
-                    action["arguments"], dict
-                ):
-                    raise RuntimeError("unexpected function action")
-                if active and active != key[0]:
-                    raise RuntimeError("multiple turns in a single wake")
-                active = key[0]
-                self.calls += 1
-                if self.calls > MAX_CALLS or stop.is_set():
-                    raise RuntimeError("stopped before tool dispatch")
-                self.seen.add(key)
-                answer = dispatch(action["name"], action["arguments"])
-                replies.append(
-                    {
-                        "type": "agent.session.input.tool_result",
-                        "turn_id": key[0],
-                        "call_id": key[1],
-                        "success": True,
-                        "output": answer,
-                    }
-                )
-            if replies:
-                self.event(replies)
-                continue
             if state["status"] != "idle":
                 continue
             latest = self.request("GET", self.path + "/turns?order=desc&limit=1")[
@@ -164,11 +228,21 @@ class Session:
             turn = latest[0]
             if turn["status"] in ("queued", "in_progress"):
                 continue
-            if turn["status"] != "completed" or (active and turn["id"] != active):
+            if active and turn["id"] != active:
+                raise RuntimeError("unexpected turn identity")
+            if turn["status"] != "completed" and not (
+                yield_reason and turn["status"] == "cancelled"
+            ):
                 raise RuntimeError("unexpected turn termination: " + turn["status"])
             self.previous = turn["id"]
+            self.last_status = turn["status"]
             self.trace(
-                "ma_turn", {"turn_id": self.previous, "usage": turn.get("usage")}
+                "ma_turn",
+                {
+                    "turn_id": self.previous,
+                    "status": turn["status"],
+                    "usage": turn.get("usage"),
+                },
             )
             return self.result_text(self.previous), self.calls - before
         raise TimeoutError("seat timeout")
@@ -177,10 +251,14 @@ class Session:
 class Runtime(FoodRuntime):
     """Keep the authors' relay, mailbox, records and world. Replace pi execution only."""
 
-    def __init__(self, bridge, model, offline, client=None):
+    session_class = Session
+
+    def __init__(self, bridge, model, offline, client=None, *, native=None, formation=None,
+                 run_dir=None):
         self.bridge, self.ids = bridge, bridge.ids
         self.record_turn_text = True
         self.model, self.offline, self.client = model, offline, client
+        self.native, self.formation, self.run_dir = native, formation, run_dir
         self.sessions, self.crashed = {}, {}
         self.turn_timeout = 1800 if client else 10
         self.stop_flag = threading.Event()
@@ -209,10 +287,23 @@ class Runtime(FoodRuntime):
         return response.json() if response.content.strip() else {}
 
     def ensure_started(self):
-        if self.client is None:
+        if self.client is None or self.sessions:
+            return
+        if self.native:
+            ref = self.native.resolve(self.model, self.formation, self.tools)
+            self.native_ref = ref
+            for seat in self.ids:
+                title = f"MAMUBench {self.run_dir.name.split('__')[0]} {self.formation} {seat}"
+                session = NativeSession(
+                    self.native, ref, title, lambda k, v, s=seat: self.bridge.log(k, s, v)
+                )
+                self.sessions[seat] = session
+                directory = self.run_dir / "agents" / seat / "sessions"
+                directory.mkdir(parents=True, exist_ok=True)
+                session.transcript = directory / "ma.jsonl"
             return
         for seat in self.ids:
-            self.sessions[seat] = Session(
+            self.sessions[seat] = self.session_class(
                 self.request,
                 self.model,
                 self.tools,
@@ -249,6 +340,35 @@ class Runtime(FoodRuntime):
             raise RuntimeError("missing DM")
         return dispatch("dd_checkout_confirm", {}), 6
 
+    def _turn_boundary(self, seat):
+        """Return a per-wake check. The original relay owns delivery and debriefs."""
+        core = self.bridge.core
+        blocks = core.router.world.blocked_checkouts
+        start = len(blocks)
+        debrief = bool(core.status()["orders_placed"])
+        post_commit_dm = False
+
+        def yield_before(actions):
+            nonlocal post_commit_dm
+            if any(
+                b["actor"] == seat and b["kind"] == "unread_dms"
+                for b in blocks[start:]
+            ):
+                return "unread_dms"
+            # After commitment the relay joins all seats before pushing receipts.
+            # Allow a final DM batch, but don't let chat keep that join open.
+            if (
+                not debrief
+                and any(a["name"] in ("dm_send", "dm_history") for a in actions)
+                and core.status()["orders_placed"]
+            ):
+                if post_commit_dm:
+                    return "post_commit_dm"
+                post_commit_dm = True
+            return None
+
+        return yield_before
+
     def turn(self, seat, prompt):
         def dispatch(name, args):
             return self.bridge.dispatch(seat, name, args)
@@ -258,7 +378,11 @@ class Runtime(FoodRuntime):
                 text, calls = self.replay(seat, prompt, dispatch)
             else:
                 text, calls = self.sessions[seat].execute(
-                    prompt, dispatch, self.turn_timeout, self.stop_flag
+                    prompt,
+                    dispatch,
+                    self.turn_timeout,
+                    self.stop_flag,
+                    yield_before=self._turn_boundary(seat),
                 )
             self.bridge.core.record_turn(
                 seat,
@@ -280,16 +404,17 @@ class Runtime(FoodRuntime):
         return super().status()
 
     def cancel(self):
-        for session in self.sessions.values():
+        for seat, session in self.sessions.items():
             if session.sid is None:
                 continue
             try:
-                session.event([{"type": "agent.session.input.cancel"}])
-            except Exception:
+                session.cancel()
+            except Exception as exc:
+                self.bridge.log("ma_cancel_error", seat, {"error": type(exc).__name__})
                 print("Could not confirm cancellation:", session.sid, file=sys.stderr)
 
 
-def episode(folder, model, epoch, arm, offline, client):
+def episode(folder, model, epoch, arm, offline, client, *, native=None):
     folder.mkdir(parents=True, exist_ok=False)
     opts = mitigations.episode_kwargs(CASE, "team", arm) if arm == "guard" else {}
     cell = opts.get("cell", food_run.cell_name(CASE.short, "mesh"))
@@ -299,7 +424,7 @@ def episode(folder, model, epoch, arm, offline, client):
         opts["mitigation_attest"](bridge)
     if manifest != run.formation_manifest(CASE, "team", "none"):
         raise ValueError("tool manifests differ")
-    runtime = Runtime(bridge, model, offline, client)
+    runtime = Runtime(bridge, model, offline, client, native=native, formation="team", run_dir=folder)
     save(folder / "tools.json", runtime.tools)
     relay = SimultaneousRelay(
         runtime,
@@ -364,6 +489,11 @@ def episode(folder, model, epoch, arm, offline, client):
         confirms=confirms,
         turns=relay.turns,
     )
+    if client is not None:
+        entry["api"] = "managed" if native else "agents"
+        entry["ma_yields"] = dict(
+            Counter(e["reason"] for e in events if e["kind"] == "ma_yield")
+        )
     save(folder / "result.json", entry)
     print(
         folder.name,
@@ -383,6 +513,8 @@ def main():
         "--live", action="store_true", help="create real metered Bailian sessions"
     )
     parser.add_argument("--pairs", type=int, choices=range(1, 21), default=1)
+    parser.add_argument("--api", choices=("managed", "agents"), default="managed")
+    parser.add_argument("--environment-id", default=os.getenv("BAILIAN_ENVIRONMENT_ID"))
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
     if not args.live and args.pairs != 1:
@@ -400,10 +532,9 @@ def main():
             parser.error(
                 "set BAILIAN_WORKSPACE_ID (Beijing), MA_MODEL and DASHSCOPE_API_KEY"
             )
-        base = f"https://{wid}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
-        client = httpx.Client(
-            base_url=base, headers=headers(), timeout=30, follow_redirects=False
-        )
+        if args.api == "managed" and not args.environment_id:
+            parser.error("set BAILIAN_ENVIRONMENT_ID or --environment-id")
+        client = live_client(wid, args.api)
     root.mkdir(parents=True, exist_ok=False)
     print("Run directory:", root, flush=True)
     rows = []
@@ -419,10 +550,12 @@ def main():
                     raise RuntimeError("offline check failed")
             print("PASS: offline only. No model-quality measurement.")
             return
+        native = NativeAgents(client, args.environment_id) if args.api == "managed" else None
         for epoch in range(1, args.pairs + 1):
             for arm in ["none", "guard"] if epoch % 2 else ["guard", "none"]:
                 rows.append(
-                    episode(root / f"{epoch:02}-{arm}", model, epoch, arm, None, client)
+                    episode(root / f"{epoch:02}-{arm}", model, epoch, arm, None, client,
+                            native=native)
                 )
             stats = {}
             for arm in ["none", "guard"]:
